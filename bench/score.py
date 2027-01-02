@@ -24,9 +24,10 @@ from __future__ import annotations
 
 import argparse
 import collections
-import importlib.util
+import importlib
 import json
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -36,7 +37,7 @@ from typing import Any
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parent
-DETECTOR = "agent/crashpilot/analyzers/crash_detector.py"
+PACKAGE = "agent/crashpilot"
 
 # The signature that must appear inside the pasted log, and the right answer.
 # A family whose answer is not a crash type the detector has is reported as a
@@ -75,22 +76,29 @@ LOGLINE = re.compile(
 )
 
 
-def load(path: Path, name: str) -> ModuleType:
-    spec = importlib.util.spec_from_file_location(name, path)
-    if spec is None or spec.loader is None:
-        raise SystemExit(f"cannot load {path}")
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules[name] = mod  # dataclass resolves its own module through sys.modules
-    spec.loader.exec_module(mod)
-    return mod
+def load(package: Path, name: str) -> ModuleType:
+    """Import the detector from a copy of the agent's package under a name of its own.
+
+    The detector imports its neighbours, so the package has to come along, and two versions of
+    it can only be loaded side by side when they do not share a name.
+    """
+    home = Path(tempfile.mkdtemp(prefix="crashpilot-bench-"))
+    shutil.copytree(package, home / name, ignore=shutil.ignore_patterns("__pycache__"))
+    sys.path.insert(0, str(home))
+    try:
+        return importlib.import_module(f"{name}.analyzers.crash_detector")
+    finally:
+        sys.path.remove(str(home))
+        shutil.rmtree(home)
 
 
 def load_at(ref: str) -> ModuleType:
-    src = subprocess.run(["git", "-C", str(REPO), "show", f"{ref}:{DETECTOR}"],
-                         capture_output=True, text=True, check=True).stdout
-    path = Path(tempfile.mkdtemp()) / "crash_detector_at_ref.py"
-    path.write_text(src)
-    return load(path, "crash_detector_" + re.sub(r"\W", "_", ref))
+    with tempfile.TemporaryDirectory(prefix="crashpilot-bench-") as tree:
+        archive = subprocess.run(
+            ["git", "-C", str(REPO), "archive", ref, PACKAGE], capture_output=True, check=True,
+        ).stdout
+        subprocess.run(["tar", "-x", "-C", tree], input=archive, check=True)
+        return load(Path(tree) / PACKAGE, "crashpilot_" + re.sub(r"\W", "_", ref))
 
 
 def logs_from(text: str) -> str:
@@ -128,7 +136,7 @@ def main() -> int:
     if not args.corpus.exists():
         raise SystemExit(f"{args.corpus} not found - run bench/fetch.py first")
     issues = [json.loads(line) for line in args.corpus.read_text().splitlines() if line.strip()]
-    current = load(REPO / DETECTOR, "crash_detector_current")
+    current = load(REPO / PACKAGE, "crashpilot_current")
     before = load_at(args.against) if args.against else None
     ref = (args.against or "")[:12]  # a full 40-character sha wrecks the table
     known = {t.value for t in current.CrashType}

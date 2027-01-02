@@ -39,6 +39,7 @@ docker run -d --name crashpilot \
   -v /etc/machine-id:/etc/machine-id:ro \
   -v /var/log:/var/log:ro \
   -v /run/log/journal:/run/log/journal:ro \
+  -v /var/lib/systemd/pstore:/var/lib/systemd/pstore:ro \
   -v /sys:/sys:ro \
   -v /dev:/dev \
   --env-file /etc/crashpilot/.env \

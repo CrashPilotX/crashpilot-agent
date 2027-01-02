@@ -295,3 +295,53 @@ async def test_hardware_signals_do_not_break_analysis(monkeypatch, tmp_path):
     assert report["crash_type"] == "disk_error"
     assert report["analysis"]["heuristic"]["signals"] == {"smart_critical_disks": 1}
     assert len(report["analysis"]["forensic_snapshot"]["fingerprint"]) == 16
+
+
+@pytest.mark.asyncio
+async def test_a_saved_crash_dump_becomes_the_report(monkeypatch, tmp_path):
+    """From the collectors' output to the stored report, for a system disk that disappeared."""
+    import json
+    import sqlite3
+
+    from .crash_dump_samples import DISK_LOSS, DRIVER_PANIC, DRIVES, dump
+
+    monkeypatch.setenv("CRASHPILOT_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("CRASHPILOT_DB_PATH", str(tmp_path / "crashpilot.db"))
+    monkeypatch.setenv("CRASHPILOT_ANTHROPIC_API_KEY", "")
+    import crashpilot.config as cfg_mod
+    cfg_mod._settings = None
+
+    async def _collect():
+        return {
+            "journal": {
+                "boots": [
+                    {"boot_id": "a", "first_entry": "2027-01-15T08:00:00Z", "last_entry": "2027-01-15T09:59:40Z"},
+                    {"boot_id": "b", "first_entry": "2027-01-15T14:00:00Z", "last_entry": "2027-01-15T14:05:00Z"},
+                ],
+                "current_boot_id": "b", "previous_boot_id": "a",
+                "previous_boot_logs_tail": "2027-01-15T09:59:40+00:00 host app[1]: working",
+            },
+            "crash_dump": {"searched": ["pstore"], "drives": DRIVES, "dumps": [
+                dump(DISK_LOSS + "\n[ 7381.3] password=hunter2hunter2", "2027-01-15T10:03:01Z", 7381.2),
+                dump(DRIVER_PANIC, "2027-01-02T10:00:00Z", 500.1),
+            ]},
+            "platform": {"type": "bare_metal"},
+        }
+
+    monkeypatch.setattr("crashpilot.monitor.collect_telemetry", _collect)
+    report = await check_and_analyze(force=True)
+
+    assert report["crash_type"] == "disk_error" and report["severity"] == "critical"
+    assert report["crash_time"] == "2027-01-15T10:03:01Z"
+    assert report["summary"].startswith("[bare_metal] Disk stopped responding (Example SSD 4TB)")
+    assert "Example SSD 4TB" in report["analysis"]["root_cause"]
+    assert report["analysis"]["heuristic"]["signals"]["failure_chain"]["lasted_s"] == 210
+    row = sqlite3.connect(tmp_path / "crashpilot.db").execute("select telemetry, analysis from crash_reports").fetchone()
+    stored, analysis = (json.loads(column) for column in row)
+    # The built-in analysis returns no timeline of its own, and must not erase this one.
+    assert analysis["timeline"][0]["timestamp"] == "2027-01-15T09:59:30Z"
+    assert analysis["timeline"][0]["source"] == "crash_dump"
+    # A dump is a log like any other: secrets in it are masked, and older ones are not kept whole.
+    assert "hunter2" not in json.dumps(stored)
+    assert stored["crash_dump"]["this_stop"]["log"].startswith("[ 7000.1")
+    assert stored["crash_dump"]["earlier"] == [{"saved_at": "2027-01-02T10:00:00Z", "cause": "panic", "drive": None}]

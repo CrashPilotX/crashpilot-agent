@@ -27,6 +27,8 @@ import httpx
 from .amd_faults import LIVE_ALERT_PATTERNS
 from .analyzers.network_health import assess as assess_network
 from .collectors.amd_live import collect_amd_gpus
+from .collectors.crash_capture import capture_status, read_crash_capture
+from .collectors.dmesg import NVME_TROUBLE_PATTERN
 from .collectors.net_health import take_sample as take_network_sample
 from .collectors.temps_live import collect_temperatures
 from .config import require_https
@@ -86,6 +88,9 @@ _LIVE_DMESG_PATTERN = re.compile(
         r"ata\d+.*error",
         r"SCSI.*error",
         r"nvme.*error",
+        # A drive that stalls or drops off the bus prints no "error". When it is the system
+        # disk this can be the only warning that leaves the machine.
+        NVME_TROUBLE_PATTERN,
         r"GPU fault",
         # NVRM prints its version banner on every boot, so match the
         # failures (Xid faults, allocation failures) rather than the name.
@@ -1296,6 +1301,10 @@ def _build_agent_health(dmesg: dict[str, Any]) -> dict[str, Any]:
     except Exception as exc:
         health["config_error"] = str(exc)
     try:
+        health["crash_capture"] = capture_status(read_crash_capture())
+    except Exception as exc:
+        log.debug("Could not check crash capture: %s", exc)
+    try:
         mode, bytes_sent, limit_bytes = _check_egress_budget()
         health["egress"] = _egress_status(
             mode="minimal" if mode == "skip" else mode,
@@ -1752,7 +1761,25 @@ def _build_telemetry_summary(telemetry: dict[str, Any]) -> dict[str, Any]:
             "disk": system.get("disk"),
         },
         "flight_recorder": flight_recorder,
+        **_crash_dump_summary(telemetry),
     }
+
+
+def _crash_dump_summary(telemetry: dict[str, Any]) -> dict[str, Any]:
+    """The end of the log saved by the crash itself, and whether the machine can save one."""
+    summary: dict[str, Any] = {}
+    dump = (telemetry.get("crash_dump") or {}).get("this_stop")
+    if isinstance(dump, dict):
+        summary["crash_dump"] = {
+            "source": dump.get("source"),
+            "kind": dump.get("kind"),
+            "saved_at": dump.get("saved_at"),
+            "tail": (dump.get("log") or "")[-_DMESG_TAIL_CHARS:],
+        }
+    capture = telemetry.get("crash_capture") or {}
+    if "panic_storage" in capture:
+        summary["crash_capture"] = capture_status(capture)
+    return summary
 
 
 async def push_report(

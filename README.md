@@ -59,7 +59,8 @@ This agent watches every boot. When it sees an abnormal one, it reconstructs the
 | Crash Type | Detection Method |
 |---|---|
 | Out-of-memory kill | journalctl OOM killer events |
-| Kernel panic | dmesg + journalctl |
+| Kernel panic | The log the kernel saved as it died (pstore or kdump), then dmesg + journalctl; see below |
+| System disk that stopped responding | The same saved log: the drive times out, its reset fails, and the panic that follows is reported as the result |
 | GPU fault (NVIDIA Xid; AMD ring timeout, GPU reset, failed start) | nvidia-smi + kernel log |
 | Thermal shutdown | ACPI THERMTRIP + lm-sensors |
 | Machine Check Exception | mcelog / rasdaemon + dmesg |
@@ -68,13 +69,23 @@ This agent watches every boot. When it sees an abnormal one, it reconstructs the
 | Watchdog reset / soft lockup | kernel hung task detection |
 | PCIe fault | Uncorrectable AER errors raise a live alert and go to the AI analysis; the offline heuristics do not classify them |
 
+### Kernel panics, and what came before them
+
+A panicking kernel cannot write to the journal, so the journal of a machine that panicked just stops, as if the power had been cut. On most UEFI machines the kernel saves the end of its log in the firmware instead, and systemd moves it to `/var/lib/systemd/pstore` at the next boot. With kdump it goes to `/var/crash`. CrashPilot reads both, takes only the dump that belongs to the boot that just ended, and uses the time in it as the time of the crash.
+
+The last line of a dump is rarely the cause. When a system disk stops answering, the log ends with `Attempted to kill init!`, because systemd could not read itself back from the dead disk. CrashPilot follows the steps back to the first failure and names the drive. A disk is blamed only when the kernel itself gave up on it, not for a slow command that recovered.
+
+`crashpilot doctor` says whether a machine could record a panic at all. One that starts in legacy BIOS mode cannot, and a machine with `kernel.panic = 0` (the usual default) stays on but unreachable after a panic until someone restarts it. It prints the command that fixes each and changes nothing itself.
+
 ### Sudden stops
 
 A machine that loses power, or locks up hard, cannot log why. Its journal just ends. CrashPilot tells that apart from a normal shutdown or reboot by whether the end of the log shows the shutdown sequence systemd writes (the shutdown target, `systemd-shutdown`, and journald's last "Journal stopped"), and for a log with none it reads what surrounds the cut-off instead of stopping at "unknown":
 
 - what started just before it: a stress test, a benchmark, a CI job, a scheduled command;
 - how long the machine stayed down, which separates an automatic reset (a minute or two) from one that stayed dead until it was restarted by hand;
-- whether earlier boots ended the same way. One stop can be anything; the same ending on several boots with nothing in the logs points at hardware or power, not software.
+- whether earlier boots ended the same way. One stop can be anything; the same ending on several boots with nothing in the logs points at hardware or power, not software;
+- whether the machine could have saved a kernel panic. If it could and did not, a panic is unlikely. If it could not, a panic or a lost system disk looks exactly the same, and the report says so and keeps its confidence low;
+- whether a drive stalled and recovered earlier in that boot, or took the machine down before.
 
 The report states what is known, not a cause: the logs cannot tell a failing power supply from a hardware lock-up. Its first steps depend on the evidence (cap the GPU's power if a GPU load had just started; check the supply's rating and the power connectors; read the BMC event log if there is one; compare how earlier boots ended). Confidence rises only with corroboration and never reaches certainty.
 
@@ -180,6 +191,7 @@ docker run -d --name crashpilot --restart unless-stopped --stop-timeout 30 \
   --pid host --privileged -p 7878:7878 \
   -v crashpilot-data:/var/lib/crashpilot -v /etc/machine-id:/etc/machine-id:ro \
   -v /var/log:/var/log:ro -v /run/log/journal:/run/log/journal:ro \
+  -v /var/lib/systemd/pstore:/var/lib/systemd/pstore:ro \
   -v /sys:/sys:ro -v /dev:/dev \
   --env-file /etc/crashpilot/.env \
   ghcr.io/crashpilotx/crashpilot-agent:latest

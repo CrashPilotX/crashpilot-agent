@@ -466,3 +466,25 @@ class TestDoctor:
         result = runner.invoke(app, ["doctor"])
         assert result.exit_code == 1, result.output
         assert "Dashboard connection" in result.output
+
+    def test_says_what_a_crash_would_leave_behind(self, monkeypatch):
+        """A machine that cannot record a panic is told so, and how to fix it. It is not a failure."""
+        import crashpilot.collectors.crash_capture as capture_mod
+        import crashpilot.main as main_mod
+
+        monkeypatch.setenv("COLUMNS", "400")
+        reading = {"panic_storage": None, "firmware": "legacy_bios", "kdump_loaded": False, "panic_reboot_s": 0,
+                   "watchdog_armed": True, "journal_persistent": True}
+        monkeypatch.setattr(capture_mod, "read_crash_capture", lambda: reading)
+        monkeypatch.setattr(main_mod, "_is_wsl", lambda: False)
+        output = " ".join(runner.invoke(app, ["doctor"]).output.split())
+        assert "legacy BIOS mode" in output and "kernel.panic = 30" in output
+        assert "would be saved" not in output
+
+        reading["panic_storage"] = "efi_pstore"
+        output = " ".join(runner.invoke(app, ["doctor"]).output.split())
+        assert "a kernel panic would be saved" in output and "legacy BIOS" not in output
+
+        # WSL runs on Windows' own kernel setup: none of this applies there.
+        monkeypatch.setattr(main_mod, "_is_wsl", lambda: True)
+        assert "Crash evidence" not in runner.invoke(app, ["doctor"]).output

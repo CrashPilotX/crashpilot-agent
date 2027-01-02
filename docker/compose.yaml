@@ -26,6 +26,8 @@ services:
       - /etc/machine-id:/etc/machine-id:ro
       - /var/log:/var/log:ro
       - /run/log/journal:/run/log/journal:ro
+      # Where systemd puts the kernel log saved by a panic. The journal never has it.
+      - /var/lib/systemd/pstore:/var/lib/systemd/pstore:ro
       - /sys:/sys:ro
       - /dev:/dev
 

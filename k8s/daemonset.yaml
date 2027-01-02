@@ -85,6 +85,10 @@ spec:
             - name: journal
               mountPath: /run/log/journal
               readOnly: true
+            # The kernel log saved by a panic, which the journal never has.
+            - name: pstore
+              mountPath: /var/lib/systemd/pstore
+              readOnly: true
             - name: sys
               mountPath: /sys
               readOnly: true
@@ -101,6 +105,10 @@ spec:
         - name: journal
           hostPath:
             path: /run/log/journal
+            type: DirectoryOrCreate
+        - name: pstore
+          hostPath:
+            path: /var/lib/systemd/pstore
             type: DirectoryOrCreate
         - name: sys
           hostPath:

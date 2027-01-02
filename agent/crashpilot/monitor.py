@@ -22,10 +22,13 @@ from pathlib import Path
 from typing import Any
 
 from .analyzers.ai_analyzer import analyze_crash
-from .analyzers.crash_detector import CrashType, detect_crash_type
+from .analyzers.crash_detector import CrashType, DetectionResult, detect_crash_type
+from .analyzers.failure_chain import assign_dumps
 from .analyzers.forensic_snapshot import build_forensic_snapshot
 from .analyzers.timeline import build_timeline
 from .collectors.base import BaseCollector
+from .collectors.crash_capture import CrashCaptureCollector
+from .collectors.crash_dumps import CrashDumpCollector
 from .collectors.dmesg import DmesgCollector
 from .collectors.gpu import GpuCollector
 from .collectors.journal import JournalCollector
@@ -98,6 +101,8 @@ async def collect_telemetry() -> dict[str, Any]:
             SmartCollector(),
             GpuCollector(),
             ThermalCollector(),
+            CrashDumpCollector(),
+            CrashCaptureCollector(),
         ])
 
     log.info("Running %d collectors...", len(collectors))
@@ -162,6 +167,11 @@ async def check_and_analyze(force: bool = False) -> dict | None:
             ", ".join(redaction_summary["categories"]),
         )
 
+    # Keep the dump of the boot that just ended, and only the findings from older ones: each can
+    # be tens of kilobytes, and this dict is stored and sent to the analysis.
+    if "crash_dump" in telemetry:
+        telemetry["crash_dump"] = assign_dumps(telemetry)
+
     platform = telemetry.get("platform", {})
     ptype = platform.get("type", "unknown")
 
@@ -196,7 +206,7 @@ async def check_and_analyze(force: bool = False) -> dict | None:
         detection.confidence * 100,
     )
 
-    timeline = build_timeline(telemetry)
+    timeline = build_timeline(telemetry, detection.signals.get("failure_chain"))
     detection_payload = {
         "crash_type": detection.crash_type.value,
         "severity": detection.severity.value,
@@ -217,10 +227,7 @@ async def check_and_analyze(force: bool = False) -> dict | None:
         "crash_type": detection.crash_type.value,
         "severity": detection.severity.value,
         "platform": ptype,
-        "summary": (
-            f"[{ptype}] Detected {detection.crash_type.value} "
-            f"with {detection.confidence:.0%} confidence"
-        ),
+        "summary": f"[{ptype}] {_headline(detection)}",
         "telemetry": telemetry,
         "analysis": {
             "heuristic": {
@@ -257,6 +264,10 @@ async def check_and_analyze(force: bool = False) -> dict | None:
             ),
             timeout=cfg.analysis_timeout,
         )
+        # The built-in analysis has no timeline of its own and returns an empty one, which used
+        # to replace the real one built above on every machine without an AI key.
+        if not analysis_result.get("timeline"):
+            analysis_result = {key: value for key, value in analysis_result.items() if key != "timeline"}
         report["analysis"].update(analysis_result)
         report["analysis"]["ai_analyzed"] = analysis_result.get("ai_analyzed", False)
         update_analysis(report_id, report["analysis"])
@@ -319,6 +330,26 @@ async def check_and_analyze(force: bool = False) -> dict | None:
     return report
 
 
+def _headline(detection: DetectionResult) -> str:
+    """One line for the report, its notification and the terminal.
+
+    "Detected power_loss with 70% confidence" claimed a cause nobody had established: all that
+    is known about such a stop is that the log ended. Say that, and say more when more is known.
+    """
+    chain, panic = detection.signals.get("failure_chain"), detection.signals.get("panic")
+    sure = f"{detection.confidence:.0%} confidence"
+    if chain:
+        drive = chain["drive"].get("model") or chain["drive"].get("name") or "a disk"
+        after = ", which led to a kernel panic" if chain["ended_in_panic"] else ""
+        return f"Disk stopped responding ({drive}){after} ({sure})"
+    if panic:
+        where = f" in {panic['function']}" if panic.get("function") else ""
+        return f"Kernel panic{where}: {panic['reason'] or 'no reason recorded'} ({sure})"
+    if detection.signals.get("abrupt_end"):
+        return f"Stopped suddenly, with no shutdown and no error in its log ({sure})"
+    return f"Detected {detection.crash_type.value} with {sure}"
+
+
 def _extract_boot_context(
     telemetry: dict,
 ) -> tuple[str, str | None, str | None]:
@@ -340,5 +371,10 @@ def _extract_boot_context(
     # An unknown time is None, not "": an empty string sorts before every
     # date, so retention would prune the report on its first pass.
     crash_time = (boots[-2].get("last_entry") or None) if len(boots) > 1 else None
+    # A crash dump is stamped by the crash itself. The journal stops earlier, by minutes when
+    # the disk it is written to was what failed.
+    dump = (telemetry.get("crash_dump") or {}).get("this_stop")
+    if isinstance(dump, dict) and dump.get("kind") == "panic" and dump.get("saved_at"):
+        crash_time = dump["saved_at"]
 
     return current, previous, crash_time

@@ -8,6 +8,13 @@ from typing import Any
 from ..amd_faults import LIVE_ALERT_PATTERNS
 from .base import BaseCollector, run_cmd
 
+# An NVMe drive that stalled, was reset, or was given up on. Shared with the live check in
+# cloud_push.py. Deliberately not "nvme.*timeout", which also matches the line printed at every
+# boot about the drive's shutdown timeout.
+NVME_TROUBLE_PATTERN = (
+    r"nvme nvme\d+: (?:I/O .*timeout, |controller is down|Device not ready|Disabling device after reset failure)"
+)
+
 # Patterns that indicate hardware/kernel problems
 CRITICAL_PATTERNS = [
     r"Kernel panic",
@@ -36,6 +43,7 @@ CRITICAL_PATTERNS = [
     r"ata\d+.*error",
     r"SCSI.*error",
     r"nvme.*error",
+    NVME_TROUBLE_PATTERN,
     r"GPU fault",
     # Match NVRM failures, not the version banner the driver prints on every
     # boot. Kept in step with the live-dmesg pattern in cloud_push.py, which

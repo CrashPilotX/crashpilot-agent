@@ -22,7 +22,9 @@ import re
 from datetime import datetime, timezone
 from typing import Any
 
+from ..collectors.crash_capture import can_save_panic, stays_down_after_panic
 from ..shutdown_markers import ended_with_shutdown
+from .failure_chain import disk_warnings
 
 # journalctl --output=short-iso: "2026-10-22T14:12:39+00:00 host unit[pid]: message". Older
 # systemd prints the offset as +0000, and a line may have none, which is read as UTC.
@@ -158,6 +160,19 @@ def _starts(lines: list[tuple[datetime, str]], end: datetime) -> list[dict[str, 
     return found[-_MAX_STARTS:]
 
 
+def _panic_record(telemetry: dict[str, Any]) -> str:
+    """What the absence of a crash dump says: "none_saved", "cannot_save" or "unknown"."""
+    capture = telemetry.get("crash_capture") or {}
+    if "panic_storage" not in capture:
+        return "unknown"
+    if not can_save_panic(capture):
+        return "cannot_save"
+    # A dump that was there would have been the report, so reaching this point means none was,
+    # provided the place this machine saves them in could be read.
+    searched = (telemetry.get("crash_dump") or {}).get("searched") or []
+    return "none_saved" if ("pstore" if capture.get("panic_storage") else "kdump") in searched else "unknown"
+
+
 def analyze_abrupt_end(telemetry: dict[str, Any]) -> dict[str, Any] | None:
     """How the previous boot's log ended, or None if it ended with a shutdown or cannot be read."""
     journal = telemetry.get("journal") or {}
@@ -183,6 +198,11 @@ def analyze_abrupt_end(telemetry: dict[str, Any]) -> dict[str, Any] | None:
         # The boot being analysed is one of the boots checked, and is abrupt by definition.
         "abrupt_boots": sum(1 for e in endings if e["ended_cleanly"] is False),
         "gpu_vendor": _gpu_vendor(telemetry),
+        "panic_record": _panic_record(telemetry),
+        "capture": telemetry.get("crash_capture") or {},
+        "disk_warnings": disk_warnings(journal.get("disk_events") or ""),
+        "earlier_dumps": (telemetry.get("crash_dump") or {}).get("earlier") or [],
+        "drives": (telemetry.get("crash_dump") or {}).get("drives") or [],
     }
     return analysis
 
@@ -212,12 +232,31 @@ def describe(analysis: dict[str, Any]) -> list[str]:
         "None of the known crash messages (kernel panic, GPU fault, overheating, out of memory, disk error) "
         "appear in the end of that boot's log or in its logged errors."
     )
+    warnings = analysis.get("disk_warnings")
+    if warnings:
+        times = "once" if warnings["count"] == 1 else f"{warnings['count']} times"
+        lines.append(f"A drive had stalled or dropped out {times} during that boot: {warnings['last_line']}")
+    record = analysis.get("panic_record")
+    if record == "none_saved":
+        lines.append(
+            "This machine saves the kernel log when the kernel panics, and it saved none for this stop, so a "
+            "kernel panic is unlikely. That leaves lost power, a reset, or a complete freeze."
+        )
+    elif record == "cannot_save":
+        lines.append(
+            "This machine has nowhere to save a kernel panic, so a panic, or a system disk that stopped "
+            "responding, would leave exactly this same silence."
+        )
     down = analysis.get("down_for_s")
     if down is not None:
         if down >= 300:
             lines.append(
                 f"The next boot started {human_duration(down)} later. A watchdog or panic reset takes a minute or "
                 "two, so this points at a machine that stayed dead until it was restarted by hand."
+                + (
+                    " It is set to stay stopped after a kernel panic, so a panic would look like this too."
+                    if record != "none_saved" and stays_down_after_panic(analysis.get("capture") or {}) else ""
+                )
             )
         else:
             lines.append(f"The next boot started {human_duration(down)} later, which fits an automatic reset or a power cycle.")
@@ -237,6 +276,9 @@ def confidence(analysis: dict[str, Any]) -> float:
     corroborates a sudden stop rather than a crash that could not be logged: a heavy job
     that started right before it, and a machine that keeps stopping this way. It stays well
     under certainty, because the logs cannot tell a failing power supply from a lock-up.
+
+    Whether the machine could have recorded a panic matters as much. If it could and did not,
+    one explanation is gone. If it could not, every explanation is still open.
     """
     value = 0.55
     heavy = analysis.get("heavy_start")
@@ -244,4 +286,9 @@ def confidence(analysis: dict[str, Any]) -> float:
         value += 0.10
     if analysis.get("abrupt_boots", 0) >= 2:
         value += 0.15
-    return round(min(value, 0.80), 2)
+    record = analysis.get("panic_record")
+    if record == "none_saved":
+        value += 0.10
+    # However often it happens, a machine that cannot record a panic has not ruled one out.
+    limit = 0.60 if record == "cannot_save" else 0.80
+    return round(min(value, limit), 2)

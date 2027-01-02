@@ -13,6 +13,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from ..collectors.crash_capture import capture_gaps
+
 _DEFAULT: dict[str, Any] = {
     "root_cause": (
         "An abnormal shutdown or reboot was detected, but the logs don't contain "
@@ -292,10 +294,170 @@ def advice_for_detection(detection: dict[str, Any]) -> dict[str, Any]:
     week, and the useful advice differs. This is where the details the detector found
     (see analyzers/abrupt_end.py) change what the owner is told to do first.
     """
-    abrupt = (detection.get("signals") or {}).get("abrupt_end")
+    signals = detection.get("signals") or {}
+    if isinstance(signals.get("failure_chain"), dict):
+        return _disk_loss_advice(signals["failure_chain"], signals.get("earlier_dumps") or [])
+    if isinstance(signals.get("panic"), dict):
+        return _panic_advice(signals["panic"], detection.get("crash_type", "kernel_panic"))
+    abrupt = signals.get("abrupt_end")
     if detection.get("crash_type") == "power_loss" and isinstance(abrupt, dict):
         return _sudden_stop_advice(abrupt)
     return advice_for(detection.get("crash_type", "unknown"))
+
+
+def _numbered(steps: list[tuple[str, str]]) -> list[dict[str, Any]]:
+    return [
+        {"priority": number, "action": action, "rationale": rationale}
+        for number, (action, rationale) in enumerate(steps, start=1)
+    ]
+
+
+def _drive_text(drive: dict[str, str]) -> str:
+    """"WD Blue SN5100 4TB, firmware 3517H0WD", or the kernel's name for it, or ""."""
+    model, firmware = drive.get("model") or "", drive.get("firmware") or ""
+    if model:
+        return f"{model}, firmware {firmware}" if firmware else model
+    return drive.get("name") or ""
+
+
+def _clock(moment: str | None, *, with_date: bool = False) -> str:
+    """"17:04:23 UTC", or "2026-12-25 21:59 UTC" with the date."""
+    if not moment or "T" not in moment:
+        return ""
+    day, time = moment.rstrip("Z").split("T")
+    return f"{day} {time[:5]} UTC" if with_date else f"{time} UTC"
+
+
+def _disk_loss_advice(chain: dict[str, Any], earlier: list[dict[str, Any]]) -> dict[str, Any]:
+    from .abrupt_end import human_duration
+
+    drive = chain.get("drive") or {}
+    described = _drive_text(drive)
+    steps_seen = {step["key"]: step for step in chain.get("steps") or []}
+    which = "system disk" if chain.get("system_disk") else "disk"
+    began = _clock((steps_seen.get("disk_timeout") or {}).get("at"))
+
+    root_cause = f"The {which}{f' ({described})' if described else ''} stopped responding{f' at {began}' if began else ''}"
+    root_cause += (
+        ", and resetting it did not bring it back." if "disk_reset_failed" in steps_seen
+        else ", and the kernel gave up on it."
+    )
+    if "init_died" in steps_seen:
+        root_cause += (
+            " With the disk gone, systemd could not read back the parts of itself it needed and crashed, which "
+            "makes the kernel stop the machine"
+        )
+        lasted = chain.get("lasted_s")
+        root_cause += f" ({human_duration(lasted)} after the disk failed)." if began and lasted else "."
+    elif chain.get("ended_in_panic"):
+        root_cause += " The kernel stopped the machine soon after."
+    if chain.get("ended_in_panic"):
+        root_cause += " The kernel panic is the result, not the cause."
+    if chain.get("system_disk"):
+        root_cause += " The system log ends early because it is kept on that same disk."
+
+    same = [
+        item for item in earlier
+        if item.get("cause") == "disk_lost"
+        and ((item.get("drive") or {}).get("model") or (item.get("drive") or {}).get("name"))
+        == (drive.get("model") or drive.get("name"))
+    ]
+    if same:
+        when = " and ".join(filter(None, (_clock(item.get("saved_at"), with_date=True) for item in same[:3])))
+        root_cause += f" The same disk failed the same way {f'on {when}' if when else 'before'}."
+
+    firmware = (
+        f"Check the maker's site for newer firmware for the drive ({described}), and install it."
+        if drive.get("model") else "Find the drive's model (lsblk -o NAME,MODEL) and check its maker for newer firmware.",
+        "The drive was still connected but its controller did not answer, even after a reset. That points at the "
+        "drive or its firmware, not at the power supply."
+        if chain.get("still_on_bus") else
+        "A drive that stops answering until the machine is powered off is often a firmware fault, and makers fix those.",
+    )
+    replace = (
+        "Replace the drive, under warranty if it has one.",
+        f"It has now taken this machine down {len(same) + 1} times." if same
+        else "If it happens again after the firmware update, the drive itself is the likely fault.",
+    )
+    steps: list[tuple[str, str]] = [(
+        "Back up this machine now.",
+        "A drive that disappears can stay gone the next time. Writes that were in progress may already be lost.",
+    )]
+    steps += [replace, firmware] if same else [firmware, replace]
+    if drive.get("kind") == "nvme":
+        steps.append((
+            "As a test, turn off the drive's power saving: add nvme_core.default_ps_max_latency_us=0 pcie_aspm=off to "
+            "GRUB_CMDLINE_LINUX_DEFAULT in /etc/default/grub, run sudo update-grub, and restart.",
+            "Some drives hang when they wake from a low-power state. This helps with some models and not others, so "
+            "a repeat rules it out.",
+        ))
+        steps.append((
+            "Reseat the drive, check that its heatsink makes contact, and try another M.2 slot if there is one.",
+            "A poor contact or an overheating controller drops a drive in the same way. If the fault follows the "
+            "drive to another slot, it is the drive.",
+        ))
+    else:
+        steps.append((
+            "Replace the data cable and try another port and power connector.",
+            "On SATA drives a bad cable or connector causes the same errors as a failing drive.",
+        ))
+    name = drive.get("name") or ""
+    steps.append((
+        f"Check the drive's own record: sudo smartctl -a /dev/{name if name.startswith(('nvme', 'sd')) else 'sdX'}",
+        "Look at media errors and the error log. A clean result does not clear the drive: one that hangs often "
+        "still reports PASSED.",
+    ))
+    return {
+        "root_cause": root_cause,
+        "remediation": _numbered(steps),
+        "monitoring_suggestions": [
+            "Watch the kernel log for \"timeout, aborting\" and \"controller is down\": they can come before a "
+            "complete failure.",
+            "Set kernel.panic to 30 so that the machine restarts by itself after a panic instead of waiting for you.",
+        ],
+        "contributing_factors": ["The same drive has failed before."] if same else [],
+    }
+
+
+def _panic_advice(panic: dict[str, Any], crash_type: str) -> dict[str, Any]:
+    """The fixed advice for the crash type, led by what this panic says about itself."""
+    base = advice_for(crash_type)
+    where = panic.get("function")
+    module = panic.get("module")
+    process = panic.get("process")
+    if panic.get("init_killed"):
+        cause = "systemd, the first process, which everything else depends on, ended"
+        if panic.get("init_signal"):
+            cause += f" with {panic['init_signal']}"
+        root_cause = (
+            f"The kernel stopped the machine because {cause}. The saved log does not show why. Memory or disk "
+            "trouble is the usual reason, because systemd itself very rarely crashes."
+        )
+        first = (
+            "Test the memory with memtest86+ for at least one full pass, and check the system disk: sudo smartctl -a "
+            "on its device.",
+            "systemd crashing usually means its code or data could not be read back correctly.",
+        )
+    elif where:
+        root_cause = (
+            f"The kernel hit a fault in {where}{f' (module {module})' if module else ''}"
+            f"{f' while running {process}' if process else ''} and stopped the machine: {panic['reason']}."
+        )
+        first = (
+            f"Update the {module} driver, or go back to the version before the crashes started." if module
+            else f"Search for \"{where}\" together with your kernel version (uname -r), and install the latest kernel.",
+            "The function that faulted is where to look first. It can also be the victim of corruption elsewhere.",
+        )
+    else:
+        root_cause = f"The kernel stopped the machine: {panic['reason'] or 'no reason was recorded'}."
+        first = (
+            "Read the whole saved log: sudo find /var/lib/systemd/pstore -name dmesg.txt",
+            "The lines before the panic say what led to it. systemd deletes these files after 14 days.",
+        )
+    steps = [first, *((step["action"], step["rationale"]) for step in base["remediation"]
+                      # The previous boot's journal never contains a panic that was read from a dump.
+                      if "journalctl -k -b -1" not in step["action"])]
+    return {**base, "root_cause": root_cause, "remediation": _numbered(steps)}
 
 
 # How a GPU workload is capped, by vendor. Written as the thing to do, not a recipe: the right
@@ -336,11 +498,48 @@ def _sudden_stop_advice(abrupt: dict[str, Any]) -> dict[str, Any]:
             f" It has happened on {stops} of the last {checked} boots, which points at hardware or power "
             "rather than a one-off software fault."
         )
-    root_cause += (
-        " The logs cannot tell a failing power supply from a hardware lock-up of the GPU, memory or motherboard."
-    )
+    record = abrupt.get("panic_record")
+    if record == "none_saved":
+        root_cause += (
+            " This machine saves kernel panics and saved none, so a panic is unlikely. What is left is lost power, "
+            "a reset or a complete freeze, and the logs cannot tell those apart."
+        )
+    elif record == "cannot_save":
+        root_cause += (
+            " This machine cannot record a kernel panic, so the logs cannot tell lost power from a panic, a freeze, "
+            "or a system disk that stopped responding."
+        )
+    else:
+        root_cause += (
+            " The logs cannot tell a failing power supply from a hardware lock-up of the GPU, memory or motherboard."
+        )
 
     steps: list[tuple[str, str]] = []
+    warnings = abrupt.get("disk_warnings")
+    drives = [text for drive in abrupt.get("drives") or [] if (text := _drive_text(drive))]
+    lost_before = [item for item in abrupt.get("earlier_dumps") or [] if item.get("cause") == "disk_lost"]
+    if lost_before:
+        last = lost_before[0]
+        described = _drive_text(last.get("drive") or {}) or "the system disk"
+        root_cause += (
+            f" An earlier stop, on {_clock(last.get('saved_at'), with_date=True)}, was caused by a disk that stopped "
+            f"responding ({described}). That makes the same disk the first thing to suspect here."
+        )
+        steps.append((
+            f"Back up, then update the firmware of the drive or replace it: {described}.",
+            "It is known to have taken this machine down before.",
+        ))
+    if warnings:
+        steps.append((
+            f"Start with the drive that stalled before the stop: {warnings['last_line']}",
+            "A system disk that disappears takes the log with it, so this may be the last thing it could record.",
+        ))
+    if record == "cannot_save":
+        # Without this the next stop will say as little as this one did.
+        steps += [
+            (gap["action"], gap["problem"])
+            for gap in capture_gaps(abrupt.get("capture") or {}) if gap["key"] in ("panic_reboot", "panic_storage")
+        ]
     if right and right["heavy"] in ("gpu_stress", "gpu_compute"):
         cap = _GPU_CAP.get(abrupt.get("gpu_vendor") or "")
         steps.append((
@@ -370,6 +569,11 @@ def _sudden_stop_advice(abrupt: dict[str, Any]) -> dict[str, Any]:
             "A BMC can record a power-supply or thermal event that the operating system never saw.",
         ),
     ]
+    if drives and record != "none_saved":
+        steps.append((
+            f"Check the maker's site for newer SSD firmware. Installed: {'; '.join(drives[:3])}.",
+            "An SSD that stops responding ends the log without a trace, because the log is on it.",
+        ))
     if recurring:
         steps.append((
             "Compare how the earlier boots ended: journalctl -b -1 -n 30 --no-pager, then -b -2, -b -3.",
@@ -388,10 +592,7 @@ def _sudden_stop_advice(abrupt: dict[str, Any]) -> dict[str, Any]:
         contributing.append("The same ending on several boots of the same machine.")
     return {
         "root_cause": root_cause,
-        "remediation": [
-            {"priority": number, "action": action, "rationale": rationale}
-            for number, (action, rationale) in enumerate(steps, start=1)
-        ],
+        "remediation": _numbered(steps),
         "monitoring_suggestions": [
             "Keep persistent journald storage (Storage=persistent) so the end of every boot's log survives.",
             "Watch GPU power draw and temperature in the dashboard while the load runs: a card close to its "
