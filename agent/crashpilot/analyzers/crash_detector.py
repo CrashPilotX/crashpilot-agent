@@ -12,6 +12,7 @@ from ..shutdown_markers import SHUTDOWN_SEQUENCE_PATTERNS, ended_with_shutdown, 
 from .abrupt_end import analyze_abrupt_end
 from .abrupt_end import confidence as abrupt_end_confidence
 from .abrupt_end import describe as describe_abrupt_end
+from .failure_chain import analyze_disk_loss, describe_panic, disk_loss_in
 
 
 class CrashType(str, Enum):
@@ -141,6 +142,12 @@ _RULES: list[tuple[CrashType, Severity, list[str]]] = [
 def detect_crash_type(telemetry: dict[str, Any]) -> DetectionResult:
     """Run heuristic rules against collected telemetry to classify the crash."""
 
+    # A dump the kernel saved as it died is the best evidence there is. The journal of the
+    # same boot ends before the failure, so nothing in it can outvote the dump.
+    dumped = _detect_from_dump(telemetry)
+    if dumped is not None:
+        return dumped
+
     # Aggregate all text evidence
     text_corpus = _build_corpus(telemetry)
     line_sources = _line_source_map(telemetry)
@@ -157,6 +164,14 @@ def detect_crash_type(telemetry: dict[str, Any]) -> DetectionResult:
             evidence=shutdown_hits,
             evidence_sources=[_line_source(line_sources, e) for e in shutdown_hits],
         )
+
+    # A panic that reached the log itself, or a log handed to `crashpilot classify`.
+    if _PANIC_LINE.search(text_corpus):
+        loss = analyze_disk_loss(text_corpus)
+        if loss and loss["ended_in_panic"]:
+            result = _disk_loss_result(loss, {})
+            result.evidence_sources = [_line_source(line_sources, e) for e in result.evidence]
+            return result
 
     # Run through prioritized rules
     best: DetectionResult | None = None
@@ -216,6 +231,75 @@ def detect_crash_type(telemetry: dict[str, Any]) -> DetectionResult:
     return result
 
 
+# The steps of a lost disk worth showing when there is room for only a few lines, best first.
+_STEP_PRIORITY = ("disk_lost", "init_died", "disk_timeout", "disk_reset_failed", "swap_failed", "panic", "filesystem_failed")
+_MAX_EVIDENCE = 5
+
+
+def _disk_loss_result(loss: dict[str, Any], signals: dict[str, Any]) -> DetectionResult:
+    """The system disk went away. The panic that followed is a symptom, and is reported as one."""
+    chosen = sorted(loss["steps"], key=lambda step: _STEP_PRIORITY.index(step["key"]))[:_MAX_EVIDENCE]
+    evidence = list(dict.fromkeys(step["line"] for step in loss["steps"] if step in chosen))
+    return DetectionResult(
+        crash_type=CrashType.DISK_ERROR,
+        severity=Severity.CRITICAL,
+        confidence=0.95,
+        evidence=evidence,
+        evidence_sources=["crash_dump"] * len(evidence),
+        signals={"failure_chain": loss, **signals},
+    )
+
+
+# What the kernel says when it stops for one of these reasons. Anything else stays a panic.
+_PANIC_REASONS: tuple[tuple[CrashType, re.Pattern[str]], ...] = (
+    (CrashType.MCE, re.compile(r"machine check|hardware (?:memory )?error", re.IGNORECASE)),
+    (CrashType.OOM_KILL, re.compile(r"out of memory|deadlocked on memory", re.IGNORECASE)),
+)
+
+
+def _detect_from_dump(telemetry: dict[str, Any]) -> DetectionResult | None:
+    """Classify the crash from the log the kernel saved while it was going down."""
+    dumps = telemetry.get("crash_dump") or {}
+    dump = dumps.get("this_stop")
+    # An oops does not have to end a boot, so it is left to the rules (see _build_corpus).
+    if not isinstance(dump, dict) or dump.get("kind") != "panic":
+        return None
+    log = dump.get("log") or ""
+    signals: dict[str, Any] = {
+        "crash_dump": {key: dump.get(key) for key in ("source", "saved_at", "uptime_s")},
+        "earlier_dumps": dumps.get("earlier") or [],
+    }
+    loss = disk_loss_in(dump, dumps.get("drives") or [])
+    if loss is not None:
+        return _disk_loss_result(loss, signals)
+
+    panic = describe_panic(log)
+    if panic is None:
+        # Only the start of the dump survived. That it is there still says the kernel panicked.
+        evidence = [line.strip()[:200] for line in log.splitlines() if line.strip()][-3:]
+        confidence = 0.80
+    else:
+        evidence = [line for line in (panic["fault_line"], panic["panic_line"]) if line]
+        confidence = 0.95
+        signals["panic"] = panic
+    reason = panic["reason"] if panic else ""
+    crash_type = next((kind for kind, pattern in _PANIC_REASONS if pattern.search(reason)), CrashType.KERNEL_PANIC)
+    return DetectionResult(
+        crash_type=crash_type,
+        severity=Severity.CRITICAL,
+        confidence=confidence,
+        evidence=evidence,
+        evidence_sources=["crash_dump"] * len(evidence),
+        signals=signals,
+    )
+
+
+def _saved_oops(telemetry: dict[str, Any]) -> str:
+    """The log of a fault the kernel saved but survived, for the rules to read."""
+    dump = (telemetry.get("crash_dump") or {}).get("this_stop")
+    return (dump.get("log") or "")[-10000:] if isinstance(dump, dict) and dump.get("kind") != "panic" else ""
+
+
 def _line_source_map(telemetry: dict) -> dict[str, str]:
     """Map each distinct log line to the collector it came from, so a
     heuristic evidence line (just matched text - see _match_patterns) can be
@@ -231,6 +315,7 @@ def _line_source_map(telemetry: dict) -> dict[str, str]:
     # match wins below, so check gpu_nvidia before dmesg/journal.
     chunks = (
         ("gpu_nvidia", gpu.get("nvidia", {}).get("xid_errors", "")),
+        ("crash_dump", _saved_oops(telemetry)),
         ("dmesg", dmesg.get("full_tail", "")[-10000:]),
         ("dmesg", "\n".join(dmesg.get("critical_events", []))),
         ("dmesg", dmesg.get("mce_events", "")),
@@ -269,6 +354,7 @@ def _build_corpus(telemetry: dict) -> str:
 
     gpu = telemetry.get("gpu", {})
     parts.append(gpu.get("nvidia", {}).get("xid_errors", ""))
+    parts.append(_saved_oops(telemetry))
 
     return "\n".join(filter(None, parts))
 

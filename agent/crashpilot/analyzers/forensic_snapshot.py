@@ -8,7 +8,8 @@ from typing import Any
 
 FORENSIC_SCHEMA_VERSION = 1
 _COLLECTOR_NAMES = (
-    "journal", "dmesg", "system", "smart", "gpu", "thermal", "wsl", "flight_recorder"
+    "journal", "dmesg", "system", "smart", "gpu", "thermal", "wsl", "flight_recorder",
+    "crash_dump", "crash_capture",
 )
 
 
@@ -26,6 +27,23 @@ def _root_disk(system: dict[str, Any]) -> dict[str, Any] | None:
     disk = system.get("disk") or {}
     filesystems = disk.get("filesystems") or []
     return next((item for item in filesystems if item.get("mountpoint") == "/"), None)
+
+
+def _same_failure_key(signals: Any) -> list[Any] | None:
+    """What identifies a failure read from a crash dump.
+
+    Its log lines carry the seconds since boot and block numbers, which differ every time. The
+    drive that was lost, or the kernel function that faulted, is what two crashes share.
+    """
+    if not isinstance(signals, dict):
+        return None
+    chain, panic = signals.get("failure_chain"), signals.get("panic")
+    if isinstance(chain, dict):
+        drive = chain.get("drive") or {}
+        return [chain.get("cause"), drive.get("model") or drive.get("name")]
+    if isinstance(panic, dict):
+        return ["panic", panic.get("function") or panic.get("reason"), panic.get("module")]
+    return None
 
 
 def build_forensic_snapshot(
@@ -61,7 +79,7 @@ def build_forensic_snapshot(
     })
     fingerprint_payload = {
         "crash_type": detection.get("crash_type"),
-        "evidence": evidence[:8],
+        "evidence": _same_failure_key(signals) or evidence[:8],
         "signals": signal_names[:8],
     }
     fingerprint = hashlib.sha256(

@@ -7,6 +7,7 @@ import re
 from datetime import datetime, timezone
 from typing import Any
 
+from ..analyzers.failure_chain import DISK_WARNING_GREP
 from ..shutdown_markers import ended_with_shutdown, journal_output
 from .base import BaseCollector, run_cmd
 
@@ -76,6 +77,9 @@ class JournalCollector(BaseCollector):
         coredumps = await self._get_coredumps()
         # OOM kills
         oom_events = await self._get_oom_events(prev_boot_id)
+        # Drives that stalled or reset during that boot. Printed as warnings, so the error
+        # query above does not return them, and a busy machine pushes them out of the tail.
+        disk_events = await self._get_disk_events(prev_boot_id)
         # Whether earlier boots also ended without a shutdown sequence: one such stop can be
         # anything, but the same ending several times over is a pattern.
         boot_endings = await self._get_boot_endings(boots)
@@ -90,6 +94,7 @@ class JournalCollector(BaseCollector):
             "boot_endings": boot_endings,
             "coredumps": coredumps,
             "oom_events": oom_events,
+            "disk_events": disk_events,
         }
 
     async def _list_boots(self) -> list[dict]:
@@ -196,3 +201,12 @@ class JournalCollector(BaseCollector):
         args += ["--grep=Out of memory|oom_kill|Killed process"]
         stdout, _, _ = await run_cmd(*args)
         return stdout
+
+    async def _get_disk_events(self, boot_id: str | None) -> str:
+        if not boot_id:
+            return ""
+        stdout, _, _ = await run_cmd(
+            "journalctl", "--dmesg", f"--boot={boot_id}", "--no-pager", "--output=short-iso",
+            "--lines=100", f"--grep={DISK_WARNING_GREP}", "--case-sensitive=false",
+        )
+        return journal_output(stdout)

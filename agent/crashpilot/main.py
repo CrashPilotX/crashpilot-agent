@@ -990,6 +990,13 @@ def update(
         console.print("[green]✓ CrashPilotX agent is already up to date.[/green]")
 
 
+def _is_wsl(version: Path = Path("/proc/version")) -> bool:
+    try:
+        return "microsoft" in version.read_text(encoding="utf-8", errors="replace").lower()
+    except OSError:
+        return False
+
+
 @app.command()
 def doctor() -> None:
     """[bold]Diagnose[/bold] the agent setup and its connection to the dashboard."""
@@ -1124,7 +1131,17 @@ def doctor() -> None:
         report("systemd", "warn", "not available",
                "Ensure something runs `crashpilot heartbeat` every ~60s to stay online.")
 
-    # 6. Stored reports + pending uploads (backfill queue)
+    # 6. Would a crash leave anything to read? A virtual kernel under WSL has none of this.
+    if not _is_wsl():
+        from .collectors.crash_capture import can_save_panic, capture_gaps, read_crash_capture
+
+        capture = read_crash_capture()
+        if can_save_panic(capture):
+            report("Crash evidence", "ok", "a kernel panic would be saved and explained after the restart")
+        for gap in capture_gaps(capture):
+            report("Crash evidence", "warn", gap["problem"], gap["action"])
+
+    # 7. Stored reports + pending uploads (backfill queue)
     report("Local reports", "ok", f"{count_reports()} stored")
     pending = count_unpushed()
     if pending:

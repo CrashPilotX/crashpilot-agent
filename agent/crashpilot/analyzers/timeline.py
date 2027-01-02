@@ -31,9 +31,19 @@ _LEVEL_MAP = {
 }
 
 
-def build_timeline(telemetry: dict[str, Any]) -> list[dict]:
+def build_timeline(telemetry: dict[str, Any], failure_chain: dict[str, Any] | None = None) -> list[dict]:
     """Parse telemetry sources into a unified, sorted timeline."""
     events: list[TimelineEvent] = []
+
+    # The steps read from a crash dump, which the journal of that boot does not have.
+    for step in (failure_chain or {}).get("steps") or []:
+        events.append(TimelineEvent(
+            timestamp=step.get("at") or "",
+            source="crash_dump",
+            level="critical",
+            message=f"{step['title'][0].upper()}{step['title'][1:]}: {step['line']}"[:200],
+            raw=step["line"],
+        ))
 
     # Journal logs
     journal = telemetry.get("journal", {})
